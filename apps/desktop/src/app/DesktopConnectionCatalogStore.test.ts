@@ -251,7 +251,7 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
-  it.effect("surfaces malformed catalog documents without deleting them", () =>
+  it.effect("opens without a catalog when both copies are malformed", () =>
     withStore(
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -260,16 +260,70 @@ describe("DesktopConnectionCatalogStore", () => {
         const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
         const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
         yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-        yield* fileSystem.writeFileString(catalogPath, "{not-json");
-
-        const error = yield* store.get.pipe(Effect.flip);
-        assert.instanceOf(
-          error,
-          DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreDocumentDecodeError,
+        yield* fileSystem.writeFileString(
+          environment.savedEnvironmentRegistryPath,
+          yield* encodeLegacySavedEnvironments({
+            version: 1,
+            records: [
+              {
+                environmentId: "removed-environment",
+                label: "Removed environment",
+                httpBaseUrl: "https://relay.example.com/",
+                wsBaseUrl: "wss://relay.example.com/",
+                createdAt: "2026-06-01T00:00:00.000Z",
+                lastConnectedAt: null,
+              },
+            ],
+          }),
         );
-        assert.equal(error.catalogPath, catalogPath);
-        assert.exists(error.cause);
-        assert.equal(yield* fileSystem.readFileString(catalogPath), "{not-json");
+        const corrupted = "\0".repeat(128);
+        yield* fileSystem.writeFileString(catalogPath, corrupted);
+        yield* fileSystem.writeFileString(`${catalogPath}.last-good`, corrupted);
+
+        assert.deepStrictEqual(yield* store.get, Option.none());
+        assert.deepStrictEqual(yield* store.get, Option.none());
+        assert.equal(yield* fileSystem.readFileString(catalogPath), corrupted);
+        assert.equal(yield* fileSystem.readFileString(`${catalogPath}.last-good`), corrupted);
+
+        assert.isTrue(yield* store.set(emptyCatalog));
+        assert.deepStrictEqual(yield* store.get, Option.some(emptyCatalog));
+        assert.isTrue(
+          (yield* savedFilesHolding(environment.stateDir, corrupted)).some((name) =>
+            name.startsWith("connection-catalog.json.unreadable-"),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.effect("loads the latest encrypted backup when the primary is zeroed or missing", () =>
+    withStore(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+        const updatedCatalog = emptyCatalog.replace(
+          '"disabledEnvironmentIds":[]',
+          '"disabledEnvironmentIds":["disabled-environment"]',
+        );
+        assert.isTrue(yield* store.set(emptyCatalog));
+        const previous = yield* fileSystem.readFileString(catalogPath);
+        assert.isTrue(yield* store.set(updatedCatalog));
+        const original = yield* fileSystem.readFileString(catalogPath);
+        const corrupted = "\0".repeat(original.length);
+
+        yield* fileSystem.writeFileString(catalogPath, previous);
+        assert.deepStrictEqual(yield* store.get, Option.some(emptyCatalog));
+
+        yield* fileSystem.writeFileString(catalogPath, corrupted);
+        assert.deepStrictEqual(yield* store.get, Option.some(updatedCatalog));
+        assert.equal(yield* fileSystem.readFileString(catalogPath), corrupted);
+
+        yield* fileSystem.remove(catalogPath);
+        assert.deepStrictEqual(yield* store.get, Option.some(updatedCatalog));
+        assert.equal(yield* fileSystem.readFileString(`${catalogPath}.last-good`), original);
       }),
     ),
   );
@@ -298,7 +352,7 @@ describe("DesktopConnectionCatalogStore", () => {
         for (const name of yield* fileSystem.readDirectory(stateDir)) {
           const entryPath = path.join(stateDir, name);
           if (
-            entryPath !== catalogPath &&
+            name.endsWith(".undecryptable") &&
             (yield* fileSystem.readFileString(entryPath)) === original
           ) {
             backups.push(entryPath);

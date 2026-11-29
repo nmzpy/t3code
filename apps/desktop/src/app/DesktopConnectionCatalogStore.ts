@@ -14,10 +14,10 @@ import {
   type ConnectionCatalogDocument as RuntimeConnectionCatalogDocumentType,
 } from "@t3tools/client-runtime/platform";
 import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
@@ -54,11 +55,9 @@ const decodeRuntimeConnectionCatalogDocumentJson = Schema.decodeEffect(
 );
 
 const DesktopConnectionCatalogStoreWriteOperation = Schema.Literals([
-  "create-temporary-file-name",
   "encode-document",
-  "create-directory",
-  "write-temporary-file",
-  "replace-catalog-file",
+  "write-document",
+  "write-recovery-copy",
   "preserve-undecryptable-catalog",
   "keep-unreadable-catalog",
 ]);
@@ -113,7 +112,7 @@ export class DesktopConnectionCatalogStoreReadError extends Schema.TaggedError<D
   }
 }
 
-export class DesktopConnectionCatalogStoreDocumentDecodeError extends Schema.TaggedError<DesktopConnectionCatalogStoreDocumentDecodeError>()(
+class DesktopConnectionCatalogStoreDocumentDecodeError extends Schema.TaggedError<DesktopConnectionCatalogStoreDocumentDecodeError>()(
   "DesktopConnectionCatalogStoreDocumentDecodeError",
   {
     catalogPath: Schema.String,
@@ -160,7 +159,6 @@ export class DesktopConnectionCatalogStore extends Context.Service<
     readonly get: Effect.Effect<
       Option.Option<string>,
       | DesktopConnectionCatalogStoreReadError
-      | DesktopConnectionCatalogStoreDocumentDecodeError
       | DesktopConnectionCatalogStoreDecodeError
       | DesktopConnectionCatalogStoreMigrationError
       | DesktopConnectionCatalogStoreProtectionError
@@ -219,60 +217,6 @@ const readDocument = (fileSystem: FileSystem.FileSystem, catalogPath: string) =>
           ),
     ),
   );
-
-const writeDocument = Effect.fn("desktop.connectionCatalogStore.writeDocument")(function* (input: {
-  readonly fileSystem: FileSystem.FileSystem;
-  readonly path: Path.Path;
-  readonly catalogPath: string;
-  readonly contents: string;
-  readonly suffix: string;
-}): Effect.fn.Return<void, DesktopConnectionCatalogStoreWriteError> {
-  const directory = input.path.dirname(input.catalogPath);
-  const tempPath = `${input.catalogPath}.${process.pid}.${input.suffix}.tmp`;
-  yield* input.fileSystem.makeDirectory(directory, { recursive: true }).pipe(
-    Effect.mapError(
-      (cause) =>
-        new DesktopConnectionCatalogStoreWriteError({
-          operation: "create-directory",
-          path: directory,
-          cause,
-        }),
-    ),
-  );
-  yield* Effect.gen(function* () {
-    yield* input.fileSystem.writeFileString(tempPath, input.contents).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreWriteError({
-            operation: "write-temporary-file",
-            path: tempPath,
-            cause,
-          }),
-      ),
-    );
-    yield* input.fileSystem.rename(tempPath, input.catalogPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreWriteError({
-            operation: "replace-catalog-file",
-            path: input.catalogPath,
-            cause,
-          }),
-      ),
-    );
-  }).pipe(
-    Effect.ensuring(
-      input.fileSystem.remove(tempPath, { force: true }).pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Could not remove a temporary connection catalog file.", {
-            tempPath,
-            error,
-          }),
-        ),
-      ),
-    ),
-  );
-});
 
 function connectionId(prefix: "bearer" | "ssh", environmentId: string): string {
   return `${prefix}:${environmentId}`;
@@ -375,9 +319,10 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
-  const random = yield* SecureRandom.SecureRandom;
   const savedEnvironments = yield* DesktopSavedEnvironments.DesktopSavedEnvironments;
   const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+  const recoveryPath = `${catalogPath}.last-good`;
+  const catalogLock = yield* Semaphore.make(1);
   const encryptionAvailable = safeStorage.isEncryptionAvailable.pipe(
     Effect.mapError(
       (cause) =>
@@ -388,6 +333,20 @@ export const make = Effect.gen(function* () {
         }),
     ),
   );
+
+  const writeDocument = (
+    filePath: string,
+    contents: string,
+    operation: "write-document" | "write-recovery-copy" | "preserve-undecryptable-catalog",
+  ) =>
+    writeFileStringAtomically({ filePath, contents }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError(
+        (cause) =>
+          new DesktopConnectionCatalogStoreWriteError({ operation, path: filePath, cause }),
+      ),
+    );
 
   // An unreadable catalog may still hold another build's saved environments and credentials.
   const keepUnreadableCatalogFile = Effect.gen(function* () {
@@ -435,14 +394,10 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    const suffix = (yield* random.uuidV4()).replace(/-/g, "");
-    yield* writeDocument({
-      fileSystem,
-      path,
-      catalogPath,
-      contents: `${encoded}\n`,
-      suffix,
-    });
+    const contents = `${encoded}\n`;
+    // A successful save has two durable copies. Until the primary commits, reads still prefer it.
+    yield* writeDocument(recoveryPath, contents, "write-recovery-copy");
+    yield* writeDocument(catalogPath, contents, "write-document");
   });
 
   // Electron regenerates its key when the OS keyring entry is lost, orphaning the catalog for
@@ -465,12 +420,9 @@ export const make = Effect.gen(function* () {
         cause,
       });
     if (!(yield* fileSystem.exists(backupPath).pipe(Effect.mapError(preserveError)))) {
-      const suffix = (yield* random.uuidV4()).replace(/-/g, "");
       // Back up the document that failed to decrypt, not the file at `catalogPath`: a
       // concurrent `set` may already have replaced it.
-      yield* writeDocument({ fileSystem, path, catalogPath: backupPath, contents, suffix }).pipe(
-        Effect.mapError(preserveError),
-      );
+      yield* writeDocument(backupPath, contents, "preserve-undecryptable-catalog");
       yield* Effect.logWarning(
         "The desktop connection catalog can no longer be decrypted; starting a new one.",
         { catalogPath, backupPath, reason: decryptError._tag },
@@ -516,6 +468,28 @@ export const make = Effect.gen(function* () {
     }),
   );
 
+  const readRecoveryDocument = readDocument(fileSystem, recoveryPath).pipe(
+    Effect.catchTags({
+      DesktopConnectionCatalogStoreDocumentDecodeError: (error) =>
+        Effect.logWarning("The desktop connection catalog recovery copy is unreadable.", {
+          recoveryPath,
+          reason: error.message,
+        }).pipe(Effect.as(Option.none())),
+    }),
+  );
+
+  const decryptIfAvailable = Effect.fnUntraced(function* (
+    snapshot: Option.Option<{
+      readonly document: EncryptedConnectionCatalogDocument;
+      readonly raw: string;
+    }>,
+  ) {
+    if (Option.isNone(snapshot) || !(yield* encryptionAvailable)) {
+      return Option.none<string>();
+    }
+    return yield* decryptDocument(snapshot.value);
+  });
+
   const migrateLegacyCatalog = Effect.gen(function* () {
     if (!(yield* encryptionAvailable)) {
       return Option.none<string>();
@@ -559,15 +533,25 @@ export const make = Effect.gen(function* () {
 
   return DesktopConnectionCatalogStore.of({
     get: Effect.gen(function* () {
-      const document = yield* readDocument(fileSystem, catalogPath);
-      if (Option.isNone(document)) {
-        return yield* migrateLegacyCatalog;
-      }
-      if (!(yield* encryptionAvailable)) {
-        return Option.none<string>();
-      }
-      return yield* decryptDocument(document.value);
-    }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get")),
+      const primary = yield* readDocument(fileSystem, catalogPath);
+      if (Option.isSome(primary)) return yield* decryptIfAvailable(primary);
+      const recovery = yield* readRecoveryDocument;
+      if (Option.isSome(recovery)) return yield* decryptIfAvailable(recovery);
+      return yield* migrateLegacyCatalog;
+    }).pipe(
+      Effect.catchTags({
+        DesktopConnectionCatalogStoreDocumentDecodeError: (error) =>
+          Effect.logWarning(
+            "The desktop connection catalog is unreadable. Checking the recovery copy.",
+            {
+              catalogPath,
+              reason: error.message,
+            },
+          ).pipe(Effect.andThen(readRecoveryDocument), Effect.flatMap(decryptIfAvailable)),
+      }),
+      catalogLock.withPermits(1),
+      Effect.withSpan("desktop.connectionCatalogStore.get"),
+    ),
     set: Effect.fn("desktop.connectionCatalogStore.set")(function* (catalog) {
       if (!(yield* encryptionAvailable)) {
         return false;
@@ -575,7 +559,7 @@ export const make = Effect.gen(function* () {
       yield* keepUnreadableCatalog;
       yield* writeCatalog(catalog);
       return true;
-    }),
+    }, catalogLock.withPermits(1)),
   });
 });
 
